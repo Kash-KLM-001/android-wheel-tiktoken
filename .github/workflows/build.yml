@@ -1,0 +1,113 @@
+name: Build Android arm64 wheels (tiktoken)
+
+on:
+  workflow_dispatch:
+
+env:
+  PACKAGE: tiktoken
+  VERSION: "0.14.0"
+  ANDROID_API_LEVEL: 24
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up host Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rust with Android target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" target add aarch64-linux-android
+
+      - name: Install Android NDK r31 beta1 (arm64 host)
+        run: |
+          cd /tmp
+          curl -sSL --retry 3 https://dl.google.com/android/repository/android-ndk-r31-beta1-linux-arm64.zip -o ndk.zip
+          unzip -q ndk.zip
+          echo "NDK=/tmp/android-ndk-r31-beta1" >> "$GITHUB_ENV"
+          echo "NDKBIN=/tmp/android-ndk-r31-beta1/toolchains/llvm/prebuilt/linux-arm64/bin" >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade setuptools wheel patchelf  setuptools-rust
+
+      - name: Build Android CPython ${{ matrix.python-version }} prefix
+        env:
+          PYVER: ${{ matrix.python-version }}
+          NDK: /tmp/android-ndk-r31-beta1
+          NDKBIN: /tmp/android-ndk-r31-beta1/toolchains/llvm/prebuilt/linux-arm64/bin
+          PYROOT: /tmp/androidpy
+        run: |
+          chmod +x scripts/setup-android-python.sh
+          bash scripts/setup-android-python.sh
+
+      - name: Build wheel
+        env:
+          PYVER: ${{ matrix.python-version }}
+          NDK: /tmp/android-ndk-r31-beta1
+          NDKBIN: /tmp/android-ndk-r31-beta1/toolchains/llvm/prebuilt/linux-arm64/bin
+        run: |
+          set -euo pipefail
+          PREFIX=/tmp/androidpy/prefix
+          CP=cp$(echo "$PYVER" | tr -d .)
+          export PATH="$NDKBIN:$PATH"
+          export CC="$NDKBIN/aarch64-linux-android24-clang"
+          export CXX="$NDKBIN/aarch64-linux-android24-clang++"
+          export AR="$NDKBIN/llvm-ar"
+          export RANLIB="$NDKBIN/llvm-ranlib"
+          export STRIP="$NDKBIN/llvm-strip"
+          export CFLAGS="-O2 --target=aarch64-linux-android24 -D__ANDROID_API__=24 -static-libstdc++ -I$PREFIX/include/python$PYVER"
+          export LDFLAGS="--target=aarch64-linux-android24 -L$PREFIX/lib -static-libstdc++"
+          export SETUPTOOLS_EXT_SUFFIX=".cpython-${CP}-aarch64-linux-android.so"
+          export _PYTHON_HOST_PLATFORM="android-24-aarch64"
+
+          export CARGO_BUILD_TARGET=aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDKBIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDKBIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RANLIB="$NDKBIN/llvm-ranlib"
+          export PYO3_CROSS=1
+          export PYO3_CROSS_LIB_DIR="$PREFIX/lib"
+          export PYO3_CROSS_PYTHON_VERSION="$PYVER"
+
+          mkdir -p /tmp/src /tmp/wheels
+          SDIST_URL=$(python -c "import json,urllib.request,sys; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/%s/%s/json'%(sys.argv[1],sys.argv[2]))); print(next(u['url'] for u in d['urls'] if u['packagetype']=='sdist'))" "$PACKAGE" "$VERSION")
+          curl -sSL --retry 3 --max-time 600 "$SDIST_URL" -o /tmp/src/sdist.tar.gz
+          mkdir -p /tmp/src/work
+          tar -xzf /tmp/src/sdist.tar.gz -C /tmp/src/work --strip-components=1
+          cd /tmp/src/work
+
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir /tmp/wheels .
+          ls -lh /tmp/wheels/*.whl
+
+      - name: Fix wheel (rename tag to android_24_arm64_v8a, remove libc++_shared)
+        env:
+          PYVER: ${{ matrix.python-version }}
+        run: |
+          python scripts/fix_android_wheel.py "$PYVER"
+
+      - name: Verify
+        run: |
+          WHL=$(ls /tmp/out/*.whl | head -1)
+          echo "WHEEL=$WHL"
+          unzip -p "$WHL" '*/WHEEL' | grep -E 'Tag:|Root-Is-Purelib:'
+          unzip -p "$WHL" '*/METADATA' | grep -E '^(Name|Version|Requires-Python):'
+          rm -rf /tmp/inspect && mkdir -p /tmp/inspect && unzip -q "$WHL" -d /tmp/inspect
+          for so in $(find /tmp/inspect -name '*.so'); do echo "-- $so"; patchelf --print-needed "$so"; done
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ matrix.python-version }}
+          path: /tmp/out/*.whl
+          retention-days: 30
